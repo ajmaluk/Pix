@@ -34,6 +34,8 @@ import kotlin.math.tan
 class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var view: GLSurfaceView
     private lateinit var prefs: Prefs
+    private lateinit var deviceProfile: DeviceProfile
+    private var arCoreIntrinsicsApplied = false
     private lateinit var head: HeadTracker
     private lateinit var thermal: ThermalGuard
     private val thermalController = ThermalController()
@@ -82,6 +84,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         prefs = Prefs(this)
+        val dm = resources.displayMetrics
+        deviceProfile = DeviceProfile.createInitial(this, prefs, dm.widthPixels, dm.heightPixels, 60f)
+        Log.i("Vision", "profile: ${deviceProfile.summary()}")
         stereo = prefs.stereo
         head = HeadTracker(this)
         audio = getSystemService(AudioManager::class.java)
@@ -106,7 +111,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 it.cancelInteraction("camera_error")
                 it.toast(m)
             }
-        })
+        }).also { it.cameraIntrinsics = deviceProfile.camera }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         view = GLSurfaceView(this).apply {
@@ -174,7 +179,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     }
 
     private fun persistSessionLog() {
-        val label = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (SDK ${android.os.Build.VERSION.SDK_INT})"
+        val label = deviceProfile.summary()
         val content = diagnostics.exportCsv(label)
         runCatching {
             io.execute {
@@ -393,6 +398,10 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun settingsChanged() {
         stereo = prefs.stereo
+        deviceProfile = deviceProfile.withEye(
+            DeviceProfile.EyeProfile(prefs.ipdMm, prefs.lensMm, prefs.distortion),
+            System.currentTimeMillis(),
+        )
         lensDirty = true
         runOnUiThread(::applyCamera)
     }
@@ -537,13 +546,18 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             return
         }
         lensProgram = Program(Shaders.LENS_V, Shaders.LENS_F)
-        scene = Scene(this, prefs, shell, thermal, room, this).also { if (apps.isNotEmpty()) it.setApps(apps) }
+        scene = Scene(this, prefs, shell, thermal, room, this).also {
+            it.environment.setCameraIntrinsics(deviceProfile.camera.camTanX, deviceProfile.camera.camTanY)
+            if (apps.isNotEmpty()) it.setApps(apps)
+        }
         runOnUiThread(::applyCamera) // don't lose requests that arrived before the scene
     }
 
     override fun onSurfaceChanged(gl: GL10?, w: Int, h: Int) {
         width = w
         height = h
+        val dm = resources.displayMetrics
+        deviceProfile = deviceProfile.withDisplaySize(w, h, dm.xdpi, dm.ydpi, System.currentTimeMillis())
         lensDirty = true
     }
 
@@ -612,6 +626,18 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             // Hand tracking doesn't depend on positional tracking: it runs on every new camera frame even when tracking is lost.
             if (room.newFrame) {
                 // Lens intrinsics arrive with the first tracked pose; until then hand position can't be computed.
+                if (!arCoreIntrinsicsApplied && room.lens[0] > 0f) {
+                    DeviceProfile.fromArCoreNormalized(
+                        room.lens[0], room.lens[1], room.lens[2], room.lens[3],
+                        room.intrinsicsWidth, room.intrinsicsHeight,
+                    )?.let { intr ->
+                        arCoreIntrinsicsApplied = true
+                        deviceProfile = deviceProfile.withCamera(intr, System.currentTimeMillis())
+                        camera.cameraIntrinsics = intr
+                        s.environment.setCameraIntrinsics(intr.camTanX, intr.camTanY)
+                        android.util.Log.i("Vision", "profile updated from ARCore: ${deviceProfile.summary()}")
+                    }
+                }
                 if (prefs.hands && room.lens[0] > 0f) {
                     val flip = rotation == Surface.ROTATION_270
                     // If the previous frame's hand image is ready, hand it to the worker; start reading the next one without waiting.

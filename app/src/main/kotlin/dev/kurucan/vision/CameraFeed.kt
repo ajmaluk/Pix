@@ -54,7 +54,8 @@ class CameraFeed(
     private var landmarker: HandLandmarker? = null
     private var small: Bitmap? = null
     private var lastDetect = 0L
-    @Volatile private var lastHand = 0L
+    @Volatile var cameraIntrinsics: DeviceProfile.CameraIntrinsics = DeviceProfile.fallbackIntrinsics()
+    private var lastHand = 0L
     @Volatile private var handActiveMs = 30L
     @Volatile private var handIdleMs = 60L
     @Volatile private var handAbsentMs = 140L
@@ -169,9 +170,10 @@ class CameraFeed(
                     onFrame()
                 }
                 if (hands && due()) frame?.let { f ->
+                    val intr = cameraIntrinsics
                     detect(f) { x, y, out, i ->
-                        out[i] = (x * 2 - 1) * Environment.CAM_TAN_X
-                        out[i + 1] = (1 - y * 2) * Environment.CAM_TAN_Y
+                        out[i] = (x - intr.cxNorm) / intr.fxNorm
+                        out[i + 1] = (intr.cyNorm - y) / intr.fyNorm
                     }
                 }
             }

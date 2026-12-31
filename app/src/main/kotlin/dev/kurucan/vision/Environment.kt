@@ -55,6 +55,15 @@ class Environment(private val drawQuad: () -> Unit) {
     private var genTick = 0
     private val live = FloatArray(16)
     private val lens = FloatArray(4)
+    @Volatile var camTanX: Float = DeviceProfile.DEFAULT_FALLBACK_TAN_X
+        private set
+    @Volatile var camTanY: Float = DeviceProfile.DEFAULT_FALLBACK_TAN_Y
+        private set
+
+    fun setCameraIntrinsics(tanX: Float, tanY: Float) {
+        if (tanX.isFinite() && tanX > 0.1f) camTanX = tanX
+        if (tanY.isFinite() && tanY > 0.1f) camTanY = tanY
+    }
 
     /** The real world is shown (live camera or scanned room). */
     val realWorld get() = shown == CAMERA
@@ -285,7 +294,7 @@ class Environment(private val drawQuad: () -> Unit) {
         glUniform4fv(sky["uTan"], 1, tan, 0)
         glUniform1f(sky["uFade"], shade)
         glUniform1i(sky["uCamera"], if (isCamera) 1 else if (realWorld) 2 else 0)
-        glUniform2f(sky["uCamTan"], CAM_TAN_X, CAM_TAN_Y)
+        glUniform2f(sky["uCamTan"], camTanX, camTanY)
         drawQuad()
         glEnable(GL_BLEND)
         if (shown != CAMERA) return
@@ -321,9 +330,6 @@ class Environment(private val drawQuad: () -> Unit) {
 
     companion object {
         const val CAMERA = 3
-        /** Poco F5 main camera: 6.49 x 4.87 mm sensor, 4.68 mm focal length. */
-        const val CAM_TAN_X = 0.694f
-        const val CAM_TAN_Y = 0.521f
         private const val PANO_W = 4096
         private const val PANO_H = 2048
         private const val TILE = 512

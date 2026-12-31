@@ -14,8 +14,8 @@ class LensGeometry(
     private val screenToLens: Float,
     strength: Float,
 ) {
-    private val k1 = 0.441f * strength
-    private val k2 = 0.156f * strength
+    private val k1 = LensGeometry.DEFAULT_K1 * strength
+    private val k2 = LensGeometry.DEFAULT_K2 * strength
 
     /** Angle at which a point [r] from the center of the screen is seen through the lens. */
     fun distort(r: Float): Float {
@@ -44,6 +44,8 @@ class LensGeometry(
     private fun fill(t: Float) = if (t <= KNEE) t else KNEE + (1f - KNEE) * (1f - exp(-(t - KNEE) / (1f - KNEE)))
 
     companion object {
+        const val DEFAULT_K1 = 0.441f
+        const val DEFAULT_K2 = 0.156f
         const val MAX_TAN = 1.2f // ~50 degrees
         const val MAX_OUTER = 1.35f // ~53 degrees; simple headsets don't show more
         private const val KNEE = 0.8f

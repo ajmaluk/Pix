@@ -52,6 +52,10 @@ class Room(private val context: Context) {
     val cameraRotation = FloatArray(16)
     /** fx, fy, cx, cy: divided by the texture size. */
     val lens = FloatArray(4)
+    var intrinsicsWidth = 0
+        private set
+    var intrinsicsHeight = 0
+        private set
     private var frame: Frame? = null
 
     private var geometry = Triple(-1, 0, 0)
@@ -243,6 +247,8 @@ class Room(private val context: Context) {
         for (i in 12..14) cameraRotation[i] = 0f
         val intrinsics = camera.textureIntrinsics
         val size = intrinsics.imageDimensions
+        intrinsicsWidth = size[0]
+        intrinsicsHeight = size[1]
         lens[0] = intrinsics.focalLength[0] / size[0]
         lens[1] = intrinsics.focalLength[1] / size[1]
         lens[2] = intrinsics.principalPoint[0] / size[0]
