@@ -747,6 +747,9 @@ class Scene(
 
     fun openWindows(): List<AppWindow> = windows.toList()
     val windowCount: Int get() = windows.size
+    val focusedWindow: AppWindow? get() = focused
+    val isScanning: Boolean get() = scanning
+    val isCinema: Boolean get() = cinema != null
 
     fun onDisplayRotated(displayId: Int) {
         val win = windows.firstOrNull { it.displayId == displayId } ?: return

@@ -33,6 +33,8 @@ class Environment(private val drawQuad: () -> Unit) {
     /** Cinema: the surroundings dim (0..1). */
     var dim = 0f
     private var dimNow = 0f
+    /** Thermal ladder toggle: slows background blend generation and pano mipmap rebuilds. */
+    @Volatile var reducedEffects = false
     private val blendPainter = runCatching { Program(Shaders.SCREEN_V, Shaders.BLEND_F) }.getOrNull()
     private val shade get() = fade * (1f - 0.8f * dimNow)
 
@@ -93,7 +95,8 @@ class Environment(private val drawQuad: () -> Unit) {
             fade = (fade + dt * 1.2f).coerceAtMost(1f)
         }
         // While in the real world, the virtual environment is prepared piece by piece in the background for blending.
-        if (shown == CAMERA && immersion > 0f && genTick++ % 2 == 0) generate(immersionKind)
+        val genStride = if (reducedEffects) 6 else 2
+        if (shown == CAMERA && immersion > 0f && genTick++ % genStride == 0) generate(immersionKind)
         val ready = shown == CAMERA && panoKind == immersionKind && blendPainter != null
         immersionNow += ((if (ready) immersion else 0f) - immersionNow) * (1f - kotlin.math.exp(-dt * 2.2f))
         if (immersionNow < 0.002f && immersion == 0f) immersionNow = 0f
@@ -185,7 +188,8 @@ class Environment(private val drawQuad: () -> Unit) {
         }
         glDisable(GL_SCISSOR_TEST)
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
-        if (shown == CAMERA && roomFrames++ % 120 == 0) { // for glass blur and filling gaps
+        val mipStride = if (reducedEffects) 360 else 120
+        if (shown == CAMERA && roomFrames++ % mipStride == 0) { // for glass blur and filling gaps
             Gl.bind(0, target.tex)
             glGenerateMipmap(GL_TEXTURE_2D)
         }

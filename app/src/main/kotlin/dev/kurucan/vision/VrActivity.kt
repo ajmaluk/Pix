@@ -36,6 +36,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var prefs: Prefs
     private lateinit var head: HeadTracker
     private lateinit var thermal: ThermalGuard
+    private val thermalController = ThermalController()
+    @Volatile private var currentRung = ThermalController.Rung.FULL
+    private var secondarySuspended = false
     private lateinit var shell: ShellClient
     private lateinit var pinch: PinchDetector
     private lateinit var camera: CameraFeed
@@ -209,9 +212,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     // ---------------------------------------------------------------- heat and camera
 
     private fun onHeat(next: ThermalGuard.Level) {
-        // By design, resolution and refresh rate never drop with heat. Heat is limited by stopping the
-        // camera (43 °C) and leaving VR (47 °C).
+        // Hard guard preserved: HOT (43C battery / SEVERE) pauses camera; CRITICAL (47C / CRITICAL) exits VR.
+        // Adaptive ladder steps down render scale, passthrough res, hand rate, env effects, window fps target,
+        // and secondary windows before the hard guard cuts off the camera. Refresh rate preference stays 60 Hz.
         level = next
+        evaluateThermalLadder()
         when (next) {
             ThermalGuard.Level.HOT -> {
                 pinch.reset()
@@ -231,13 +236,53 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         }
     }
 
+    private fun evaluateThermalLadder() {
+        val reading = ThermalController.ThermalReading(
+            androidThermalStatus = thermal.thermalStatus,
+            batteryTempC = thermal.batteryTemp.takeIf { it > 0f },
+            thermalHeadroom = thermal.thermalHeadroom,
+        )
+        val prev = currentRung
+        val next = thermalController.evaluate(reading, SystemClock.uptimeMillis())
+        if (next == prev) return
+        currentRung = next
+        camera.applyThermalRung(next)
+        if (next.renderScale != prev.renderScale) lensDirty = true
+        post { s ->
+            s.environment.reducedEffects = next.envEffectsReduced
+            if (next.suspendSecondary != secondarySuspended) {
+                secondarySuspended = next.suspendSecondary
+                val focused = s.focusedWindow
+                s.openWindows().forEach { w ->
+                    if (w !== focused) {
+                        shell.call { it.setSurface(w.displayId, if (secondarySuspended) null else w.surface) }
+                    }
+                }
+                if (secondarySuspended && s.windowCount > 1) {
+                    s.toast("Warm phone: background windows paused")
+                }
+            }
+        }
+        if (next.pauseCamera && !prev.pauseCamera) {
+            pinch.reset()
+            post { it.cancelInteraction("thermal_ladder_pause") }
+            runOnUiThread(::applyCamera)
+        }
+        if (next.safeExit && !prev.safeExit) {
+            runOnUiThread {
+                Toast.makeText(this, "VR was closed because the phone got too hot. Let it cool down for a bit.", Toast.LENGTH_LONG).show()
+                finish()
+            }
+        }
+    }
+
     private fun cameraAllowed() =
         checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     private fun applyCamera() {
         // onSurfaceCreated calls this again once the scene is ready.
         if (roomPending || !started || scene == null) return
-        val allowed = level < ThermalGuard.Level.HOT && cameraAllowed()
+        val allowed = level < ThermalGuard.Level.HOT && !currentRung.pauseCamera && cameraAllowed()
         if (roomOpened) {
             if (!allowed) {
                 camera.setThermalPaused(true)
@@ -511,8 +556,17 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         lastFrame = now
         if (now - lastDiagSnapshotNs >= 1_000_000_000L) {
             lastDiagSnapshotNs = now
+            evaluateThermalLadder()
+            val rung = currentRung
+            val workload = ThermalController.selectWorkload(
+                scanning = s.isScanning,
+                cinema = s.isCinema,
+                recording = prefs.demo && recorder != null,
+                passthrough = prefs.environment == Environment.CAMERA,
+                windowCount = s.windowCount,
+            )
             val camState = when {
-                level >= ThermalGuard.Level.HOT -> Diagnostics.CameraStatus.THERMAL_PAUSED
+                level >= ThermalGuard.Level.HOT || rung.pauseCamera -> Diagnostics.CameraStatus.THERMAL_PAUSED
                 !cameraAllowed() && (prefs.room || prefs.hands || prefs.environment == Environment.CAMERA) -> Diagnostics.CameraStatus.NO_PERMISSION
                 room.active && room.stalledFor > STALL_MS -> Diagnostics.CameraStatus.ARCORE_STALLED
                 room.active && room.tracked -> Diagnostics.CameraStatus.LIVE_ARCORE_TRACKING
@@ -536,6 +590,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 cameraStatus = camState,
                 windowCount = s.windowCount,
                 maxWindows = Scene.MAX_WINDOWS,
+                note = "rung=${rung.name} scale=${rung.renderScale} winFps=${rung.windowFps.toInt()} mode=${workload.name}",
             )
             if (prefs.diagnostics) {
                 s.updateDiagnostics(Diagnostics.formatOverlayLines(sample))
@@ -770,8 +825,8 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         if (lensMesh != 0) glDeleteBuffers(1, intArrayOf(lensMesh), 0)
         lensMesh = Gl.buffer(data)
 
-        // At the center, 1 = the screen's native resolution.
-        val quality = MAX_QUALITY
+        // At the center, 1 = the screen's native resolution; adaptive thermal ladder scales down gracefully under heat.
+        val quality = currentRung.renderScale
         val density = prefs.lensMm / 1000f * metrics.xdpi / 0.0254f * quality
         val ew = max(64, ((lens.outer + lens.inner) * density).toInt())
         val eh = max(64, (lens.vertical * 2 * density).toInt())

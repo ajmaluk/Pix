@@ -55,6 +55,10 @@ class CameraFeed(
     private var small: Bitmap? = null
     private var lastDetect = 0L
     @Volatile private var lastHand = 0L
+    @Volatile private var handActiveMs = 30L
+    @Volatile private var handIdleMs = 60L
+    @Volatile private var handAbsentMs = 140L
+    @Volatile private var passthroughTarget = Size(1280, 960)
     private var external: Bitmap? = null
     private var handsFailed = false
     private var statFrames = 0
@@ -124,13 +128,26 @@ class CameraFeed(
         worker.shutdown()
     }
 
+    fun applyThermalRung(rung: ThermalController.Rung) {
+        handActiveMs = rung.handActiveMs
+        handIdleMs = rung.handIdleMs
+        handAbsentMs = rung.handAbsentMs
+        val nextSize = Size(rung.passthroughW, rung.passthroughH)
+        if (nextSize != passthroughTarget) {
+            passthroughTarget = nextSize
+            if (passthrough && provider != null) {
+                activity.mainExecutor.execute { if (passthrough) runCatching { bind() } }
+            }
+        }
+    }
+
     private fun bind() {
         val p = provider ?: return
         val passthrough = passthrough
         val hands = hands
         p.unbindAll()
         if (!passthrough && !hands) return
-        val size = if (passthrough) Size(1280, 960) else Size(640, 480)
+        val size = if (passthrough) passthroughTarget else Size(640, 480)
         val analysis = ImageAnalysis.Builder()
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -181,11 +198,11 @@ class CameraFeed(
         source.recycle()
     }
 
-    /** Check often while a hand is visible and rarely once it has been gone a while: no wasted heat with the hand down. */
+    /** Check often while a hand is visible and rarely once it has been gone a while; scaled by thermal controller. */
     private fun due(): Boolean {
         val now = SystemClock.uptimeMillis()
         val idle = now - lastHand
-        return now - lastDetect >= if (idle < 1500) 30 else if (idle < 4000) 60 else 140
+        return now - lastDetect >= if (idle < 1500) handActiveMs else if (idle < 4000) handIdleMs else handAbsentMs
     }
 
     private var handPixels: java.nio.ByteBuffer? = null
