@@ -417,6 +417,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             System.currentTimeMillis(),
         )
         lensDirty = true
+        post { it.onPointerModeChanged() }
         runOnUiThread(::applyCamera)
     }
 
@@ -461,9 +462,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             if (stereo) {
                 // Cardboard button: touching anywhere on the screen means "click".
                 when (action) {
-                    MotionEvent.ACTION_DOWN -> s.press()
-                    MotionEvent.ACTION_UP -> s.release()
-                    MotionEvent.ACTION_CANCEL -> s.cancelInteraction("touch_cancel")
+                    MotionEvent.ACTION_DOWN -> s.press(InputArbiter.Source.VOLUME)
+                    MotionEvent.ACTION_UP -> s.release(InputArbiter.Source.VOLUME)
+                    MotionEvent.ACTION_CANCEL -> s.cancelSource(InputArbiter.Source.VOLUME, "touch_cancel")
                 }
                 return@post
             }
@@ -472,7 +473,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     touching = true
                     touchX = x; touchY = y
                     aim(s)
-                    looking = !s.press()
+                    looking = !s.press(InputArbiter.Source.CONTROLLER)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (looking) {
@@ -483,12 +484,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 }
                 MotionEvent.ACTION_UP -> {
                     aim(s)
-                    s.release()
+                    s.release(InputArbiter.Source.CONTROLLER)
                     touching = false
                     looking = false
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    s.cancelInteraction("touch_cancel")
+                    s.cancelSource(InputArbiter.Source.CONTROLLER, "touch_cancel")
                     touching = false
                     looking = false
                 }
@@ -514,11 +515,12 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_UP) return super.dispatchKeyEvent(e)
                 if (e.repeatCount == 0) {
                     val canceled = (e.flags and KeyEvent.FLAG_CANCELED) != 0
+                    val src = if (e.keyCode == KeyEvent.KEYCODE_BUTTON_A) InputArbiter.Source.CONTROLLER else InputArbiter.Source.VOLUME
                     post {
                         when {
-                            down -> it.press()
-                            canceled -> it.cancelInteraction("key_canceled")
-                            else -> it.release()
+                            down -> it.press(src)
+                            canceled -> it.cancelSource(src, "key_canceled")
+                            else -> it.release(src)
                         }
                     }
                 }
@@ -619,7 +621,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 cameraStatus = camState,
                 windowCount = s.windowCount,
                 maxWindows = Scene.MAX_WINDOWS,
-                note = "rung=${rung.name} scale=${rung.renderScale} winFps=${rung.windowFps.toInt()} mode=${workload.name}",
+                note = "rung=${rung.name} scale=${rung.renderScale} winFps=${rung.windowFps.toInt()} mode=${workload.name} in=${s.inputArbiter.activeOwner} cfl=${s.inputArbiter.conflictCount} poseFb=${s.capturePoseFallbacks}",
             )
             if (prefs.diagnostics) {
                 s.updateDiagnostics(Diagnostics.formatOverlayLines(sample))

@@ -88,6 +88,9 @@ class Scene(
     // Pointer
     private class Hit(val panel: Panel, val element: Element?, val x: Float, val y: Float, val t: Float)
 
+    val inputArbiter = InputArbiter()
+    private var activePinchSource = InputArbiter.Source.HAND
+    private var lastStereo = true
     private val ray = floatArrayOf(0f, 0f, -1f)
     private var pointerActive = true
     private var hit: Hit? = null
@@ -832,8 +835,9 @@ class Scene(
 
     /** Every frame after [setRay]: if a hand is visible, moves the pointer between the fingertips. */
     fun pointWithHand(head: FloatArray, dt: Float, stereo: Boolean, touching: Boolean) {
+        lastStereo = stereo
         head.copyInto(headNow)
-        if (!handSeen || touching) return
+        if (!handSeen || touching || !inputArbiter.allowsHandRay()) return
         pointerActive = true
         if (handFresh) {
             tipTarget.copyInto(tips)
@@ -916,7 +920,9 @@ class Scene(
     }
 
     fun handPress() {
-        if (isDown) return
+        val source = InputArbiter.pinchSource(prefs.handPointer, lastStereo)
+        if (inputArbiter.activeOwner != InputArbiter.Source.NONE) return
+        activePinchSource = source
         handPressed = true
         handNow.copyInto(handPressAt)
         gazeStart = floatArrayOf(rayYaw(), rayPitch())
@@ -929,11 +935,28 @@ class Scene(
         }
         aimHand()
         depthAtPress = handDepth
-        press()
+        press(source)
+        if (inputArbiter.activeOwner != source) {
+            handPressed = false
+            gazeStart = null
+        }
     }
 
     fun handCancel() {
-        if (handPressed) cancelInteraction("hand_cancel")
+        if (inputArbiter.cancel(activePinchSource, "hand_cancel")) {
+            abortActivePress("hand_cancel")
+        }
+    }
+
+    fun onPointerModeChanged() {
+        val owner = inputArbiter.activeOwner
+        if (owner == InputArbiter.Source.HAND || owner == InputArbiter.Source.GAZE_PINCH) {
+            cancelInteraction("pointer_mode_changed")
+        }
+    }
+
+    fun cancelSource(source: InputArbiter.Source, reason: String) {
+        if (inputArbiter.cancel(source, reason)) abortActivePress(reason)
     }
 
     /**
@@ -941,6 +964,11 @@ class Scene(
      * or Android ACTION_UP. Restores grabbed window pose on cancel.
      */
     fun cancelInteraction(reason: String = "") {
+        inputArbiter.cancelAll(reason)
+        abortActivePress(reason)
+    }
+
+    private fun abortActivePress(reason: String) {
         val p = pressed
         val backup = grabBackup
         isDown = false
@@ -978,14 +1006,15 @@ class Scene(
 
     fun handRelease() {
         if (!handPressed) return
-        release()
-        handPressed = false
-        gazeStart = null
+        if (release(activePinchSource)) {
+            handPressed = false
+            gazeStart = null
+        }
     }
 
     /** true if the press landed on something. */
-    fun press(): Boolean {
-        if (isDown) return true
+    fun press(source: InputArbiter.Source = InputArbiter.Source.CONTROLLER): Boolean {
+        if (!inputArbiter.acquireDown(source)) return isDown
         val h = pick()
         hit = h
         pressed = h
@@ -1076,13 +1105,14 @@ class Scene(
         }
     }
 
-    fun release() {
-        if (!isDown) return
+    fun release(source: InputArbiter.Source = InputArbiter.Source.CONTROLLER): Boolean {
+        if (!inputArbiter.releaseUp(source)) return false
+        if (!isDown) return true
         isDown = false
         val p = pressed
         pressed = null
         grabBackup = null
-        val e = p?.element ?: return
+        val e = p?.element ?: return true
         if (e.window != null) e.window!!.touchUp()
         else if (e.corner) windows.firstOrNull { it.panel === p.panel }?.let { w ->
             w.preview?.let { (pw, ph) -> w.preview = null; w.resizeTo(pw, ph) }
@@ -1093,6 +1123,7 @@ class Scene(
             val steady = handPressed && hypot(angle(rayYaw() - pressYaw), rayPitch() - pressPitch) < 6f
             if (steady || hit?.element === e) e.onClick?.invoke()
         }
+        return true
     }
 
     private fun panels(): List<Panel> = buildList {
@@ -1131,7 +1162,7 @@ class Scene(
 
     private fun updateDwell(dt: Float) {
         val e = hit?.element
-        if (!prefs.dwell || handSeen || isDown || e == null || e.grab) {
+        if (!prefs.dwell || !inputArbiter.canDwell(handSeen) || isDown || e == null || e.grab) {
             dwell = 0f
             dwellElement = e
             return
@@ -1148,8 +1179,8 @@ class Scene(
         if (dwell >= 1f) {
             dwell = 0f
             dwellSpent = true
-            press()
-            release()
+            press(InputArbiter.Source.DWELL)
+            release(InputArbiter.Source.DWELL)
             // If the button rebuilt the panel, the new element must not count as a "new gaze".
             hit = pick()
             dwellElement = hit?.element
