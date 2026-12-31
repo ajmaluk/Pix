@@ -209,14 +209,30 @@ class Environment(private val drawQuad: () -> Unit) {
 
     private val pbo = IntArray(2)
     private val fences = LongArray(2)
+    private val pboCapturePose = Array(2) { FloatArray(16) }
+    private val pboCaptureValid = BooleanArray(2)
+    private val pboCaptureTimeNs = LongArray(2)
     private var pboNext = 0
     private var pboSize = 0
+    var lastTakenPoseValid = false
+        private set
+    var lastTakenTimeNs = 0L
+        private set
+    val lastTakenPose = FloatArray(16)
 
     /**
      * Downscales the camera frame to [w]x[h] and starts an asynchronous readback. A synchronous read waits for the GPU
      * and stalls rendering every time, so the result is collected on a later frame with [takeHands].
      */
-    fun startHands(room: Room, w: Int, h: Int, flip: Boolean) {
+    fun startHands(
+        room: Room,
+        w: Int,
+        h: Int,
+        flip: Boolean,
+        capturePose: FloatArray? = null,
+        capturePoseValid: Boolean = false,
+        captureTimeNs: Long = 0L,
+    ) {
         val painter = handPainter ?: return
         if (fences[pboNext] != 0L) return // previous readback not collected yet
         val target = handTarget?.takeIf { it.width == w && it.height == h } ?: Target(w, h).also { handTarget?.release(); handTarget = it }
@@ -239,6 +255,13 @@ class Environment(private val drawQuad: () -> Unit) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[pboNext])
         glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0)
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0)
+        if (capturePose != null && capturePoseValid) {
+            capturePose.copyInto(pboCapturePose[pboNext])
+            pboCaptureValid[pboNext] = true
+        } else {
+            pboCaptureValid[pboNext] = false
+        }
+        pboCaptureTimeNs[pboNext] = captureTimeNs
         fences[pboNext] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)
         pboNext = 1 - pboNext
         glBindFramebuffer(GL_FRAMEBUFFER, 0)
@@ -255,6 +278,9 @@ class Environment(private val drawQuad: () -> Unit) {
             if (state != GL_ALREADY_SIGNALED && state != GL_CONDITION_SATISFIED) continue
             glDeleteSync(f)
             fences[i] = 0L
+            lastTakenPoseValid = pboCaptureValid[i]
+            lastTakenTimeNs = pboCaptureTimeNs[i]
+            if (lastTakenPoseValid) pboCapturePose[i].copyInto(lastTakenPose)
             val buffer = out() ?: return false
             glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo[i])
             val mapped = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, pboSize, GL_MAP_READ_BIT) as? java.nio.ByteBuffer

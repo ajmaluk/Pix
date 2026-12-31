@@ -105,13 +105,27 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
         thermal = ThermalGuard(this, ::onHeat)
         pinch = PinchDetector(pinchSink)
-        camera = CameraFeed(this, pinch, { }, { m ->
-            pinch.reset()
-            post {
-                it.cancelInteraction("camera_error")
-                it.toast(m)
-            }
-        }).also { it.cameraIntrinsics = deviceProfile.camera }
+        camera = CameraFeed(
+            activity = this,
+            pinch = pinch,
+            onFrame = { },
+            onError = { m ->
+                pinch.reset()
+                post {
+                    it.cancelInteraction("camera_error")
+                    it.toast(m)
+                }
+            },
+            onHandCapturePose = { pose, timeNs, valid ->
+                post { it.setHandCapturePose(pose, timeNs, valid) }
+            },
+            lookupPoseAt = { captureTimeNs, outPose ->
+                val status = head.capturePoseMatrix(captureTimeNs, HeadPoseBuffer.TimestampDomain.ELAPSED_REALTIME_NANOS, rotation, outPose)
+                status == HeadPoseBuffer.LookupStatus.EXACT ||
+                    status == HeadPoseBuffer.LookupStatus.INTERPOLATED ||
+                    status == HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
+            },
+        ).also { it.cameraIntrinsics = deviceProfile.camera }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         view = GLSurfaceView(this).apply {
@@ -534,6 +548,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private var lensMesh = 0
     private var eyes: Target? = null
     private val headM = FloatArray(16)
+    private val capPoseScratch = FloatArray(16)
     private val view4 = FloatArray(16)
     private val proj = FloatArray(16)
     private val viewProj = FloatArray(16)
@@ -640,12 +655,25 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 }
                 if (prefs.hands && room.lens[0] > 0f) {
                     val flip = rotation == Surface.ROTATION_270
-                    // If the previous frame's hand image is ready, hand it to the worker; start reading the next one without waiting.
+                    // If the previous frame's hand image is ready, hand it to the worker with its capture-time pose.
                     var taken = false
                     if (s.environment.takeHands { camera.handBuffer(HAND_W, HAND_H).also { taken = it != null } })
-                        camera.submitBuffer(HAND_W, HAND_H, room.lens, flip, true)
+                        camera.submitBuffer(
+                            HAND_W, HAND_H, room.lens, flip, true,
+                            s.environment.lastTakenPose, s.environment.lastTakenPoseValid, s.environment.lastTakenTimeNs,
+                        )
                     else if (taken) camera.submitBuffer(HAND_W, HAND_H, room.lens, flip, false)
-                    if (camera.wantsHands()) s.environment.startHands(room, HAND_W, HAND_H, flip)
+                    if (camera.wantsHands()) {
+                        val capStatus = if (room.clockMatchesDomain) {
+                            head.capturePoseMatrix(room.frameTimestampNs, HeadPoseBuffer.TimestampDomain.ELAPSED_REALTIME_NANOS, rotation, capPoseScratch)
+                        } else {
+                            HeadPoseBuffer.LookupStatus.DOMAIN_MISMATCH
+                        }
+                        val capValid = capStatus == HeadPoseBuffer.LookupStatus.EXACT ||
+                            capStatus == HeadPoseBuffer.LookupStatus.INTERPOLATED ||
+                            capStatus == HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
+                        s.environment.startHands(room, HAND_W, HAND_H, flip, capPoseScratch, capValid, room.frameTimestampNs)
+                    }
                 }
             }
         } catch (e: Exception) {

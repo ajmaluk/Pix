@@ -60,8 +60,10 @@ class Room(private val context: Context) {
 
     private var geometry = Triple(-1, 0, 0)
     private var stamp = 0L
+    val frameTimestampNs: Long get() = stamp
     private var lagChecks = 0
     private var clockMatches = 0
+    val clockMatchesDomain: Boolean get() = clockMatches >= 20
     /** Latency of the latest frame (ms). */
     var lag = 0L
         private set

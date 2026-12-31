@@ -27,8 +27,13 @@ class HeadTracker(context: Context) : SensorEventListener {
     private val quat = floatArrayOf(0f, 0f, 0f, 1f)
     private val rate = FloatArray(3)
     private var stamp = 0L
-    private var yawOffset = 0f
+    @Volatile private var yawOffset = 0f
     private var recenterPending = true
+    private val poseBuffer = HeadPoseBuffer()
+    private val poseQuatScratch = FloatArray(4)
+    private val poseDeviceScratch = FloatArray(16)
+    private val poseTmpScratch = FloatArray(16)
+    private val poseYawScratch = FloatArray(16)
 
     private val q = FloatArray(4)
     private val device = FloatArray(16)
@@ -46,6 +51,7 @@ class HeadTracker(context: Context) : SensorEventListener {
 
     fun stop() {
         manager.unregisterListener(this)
+        poseBuffer.reset()
         thread?.quitSafely()
         thread = null
     }
@@ -59,6 +65,32 @@ class HeadTracker(context: Context) : SensorEventListener {
 
     fun recenter() {
         recenterPending = true
+        poseBuffer.reset()
+    }
+
+    /**
+     * Looks up the head-to-world rotation matrix from capture time [captureTimeNs].
+     * Returns status so callers fall back explicitly on STALE/EMPTY/DOMAIN_MISMATCH.
+     */
+    fun capturePoseMatrix(
+        captureTimeNs: Long,
+        domain: HeadPoseBuffer.TimestampDomain,
+        displayRotation: Int,
+        out: FloatArray,
+        nowNs: Long = SystemClock.elapsedRealtimeNanos(),
+    ): HeadPoseBuffer.LookupStatus {
+        val status = poseBuffer.sampleAt(captureTimeNs, domain, poseQuatScratch, nowNs)
+        if (status != HeadPoseBuffer.LookupStatus.EXACT &&
+            status != HeadPoseBuffer.LookupStatus.INTERPOLATED &&
+            status != HeadPoseBuffer.LookupStatus.CLAMPED_RECENT
+        ) {
+            return status
+        }
+        quatToMatrix(poseQuatScratch, poseDeviceScratch)
+        headFromDevice(poseDeviceScratch, displayRotation, poseTmpScratch)
+        Matrix.setRotateM(poseYawScratch, 0, Math.toDegrees(-yawOffset.toDouble()).toFloat(), 0f, 1f, 0f)
+        Matrix.multiplyMM(out, 0, poseYawScratch, 0, poseTmpScratch, 0)
+        return status
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -72,6 +104,7 @@ class HeadTracker(context: Context) : SensorEventListener {
                 SensorManager.getQuaternionFromVector(q, e.values)
                 quat[0] = q[1]; quat[1] = q[2]; quat[2] = q[3]; quat[3] = q[0]
                 stamp = e.timestamp
+                poseBuffer.record(e.timestamp, quat[0], quat[1], quat[2], quat[3], HeadPoseBuffer.TimestampDomain.ELAPSED_REALTIME_NANOS)
             }
         }
     }

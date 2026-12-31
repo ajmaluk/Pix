@@ -36,6 +36,8 @@ class CameraFeed(
     private val pinch: PinchDetector,
     private val onFrame: () -> Unit,
     private val onError: (String) -> Unit,
+    private val onHandCapturePose: (pose: FloatArray?, timeNs: Long, valid: Boolean) -> Unit = { _, _, _ -> },
+    private val lookupPoseAt: (captureTimeNs: Long, outPose: FloatArray) -> Boolean = { _, _ -> false },
 ) {
     /** While room scanning owns the camera, frames come from outside. */
     private val busy = AtomicBoolean()
@@ -170,6 +172,13 @@ class CameraFeed(
                     onFrame()
                 }
                 if (hands && due()) frame?.let { f ->
+                    val captureNs = it.imageInfo.timestamp
+                    val poseScratch = FloatArray(16)
+                    val validPose = HeadPoseBuffer.isCompatibleClock(captureNs, SystemClock.elapsedRealtimeNanos()) &&
+                        lookupPoseAt(captureNs, poseScratch)
+                    activeCapturePose = if (validPose) poseScratch else null
+                    activeCaptureValid = validPose
+                    activeCaptureTimeNs = captureNs
                     val intr = cameraIntrinsics
                     detect(f) { x, y, out, i ->
                         out[i] = (x - intr.cxNorm) / intr.fxNorm
@@ -208,6 +217,9 @@ class CameraFeed(
     }
 
     private var handPixels: java.nio.ByteBuffer? = null
+    private var activeCapturePose: FloatArray? = null
+    private var activeCaptureValid = false
+    private var activeCaptureTimeNs = 0L
 
     /** Whether a new hand image should be requested (rate limit and idle worker). */
     fun wantsHands(): Boolean = due() && !busy.get()
@@ -220,9 +232,19 @@ class CameraFeed(
     }
 
     /** [lens]: fx, fy, cx, cy relative to the texture (0..1). [flip]: the image was read rotated 180 degrees. */
-    fun submitBuffer(w: Int, h: Int, lens: FloatArray, flip: Boolean, filled: Boolean) {
+    fun submitBuffer(
+        w: Int,
+        h: Int,
+        lens: FloatArray,
+        flip: Boolean,
+        filled: Boolean,
+        capturePose: FloatArray? = null,
+        capturePoseValid: Boolean = false,
+        captureTimeNs: Long = 0L,
+    ) {
         if (!filled) return busy.set(false)
         val l = lens.copyOf()
+        val poseCopy = if (capturePose != null && capturePoseValid) capturePose.copyOf() else null
         val ok = runCatching {
             worker.execute {
                 try {
@@ -230,6 +252,9 @@ class CameraFeed(
                         ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { external = it }
                     handPixels!!.rewind()
                     bitmap.copyPixelsFromBuffer(handPixels!!)
+                    activeCapturePose = poseCopy
+                    activeCaptureValid = poseCopy != null
+                    activeCaptureTimeNs = captureTimeNs
                     detect(bitmap) { x, y, out, i ->
                         val u = if (flip) 1 - x else x
                         val v = if (flip) 1 - y else y
@@ -320,6 +345,7 @@ class CameraFeed(
         val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
         lastPalm = palm
         stats(gap)
+        onHandCapturePose(activeCapturePose?.copyOf(), activeCaptureTimeNs, activeCaptureValid)
         pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm, confidence)
     }
 

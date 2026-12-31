@@ -134,6 +134,11 @@ class Scene(
     private var handDepth = 0f
     private var depthAtPress = 0f
     private val headNow = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private val handCapturePose = FloatArray(16).also { Matrix.setIdentityM(it, 0) }
+    private var handCapturePoseValid = false
+    private var handCaptureTimeNs = 0L
+    var capturePoseFallbacks = 0L
+        private set
     private var headGaze = false
     private var gazeStart: FloatArray? = null
     private var dwell = 0f
@@ -868,10 +873,21 @@ class Scene(
         } else toWorld(handNow[0] + handShift[0], handNow[1] + handShift[1], ray)
     }
 
-    /** World direction from view-angle tangents. */
-    private fun toWorld(x: Float, y: Float, out: FloatArray) {
+    /** World direction from view-angle tangents using capture-time head pose when valid. */
+    private fun toWorld(x: Float, y: Float, out: FloatArray, basis: FloatArray = if (handCapturePoseValid) handCapturePose else headNow) {
         val n = hypot(hypot(x, y), 1f)
-        for (i in 0..2) out[i] = (headNow[i] * x + headNow[4 + i] * y - headNow[8 + i]) / n
+        for (i in 0..2) out[i] = (basis[i] * x + basis[4 + i] * y - basis[8 + i]) / n
+    }
+
+    fun setHandCapturePose(pose: FloatArray?, timeNs: Long, valid: Boolean) {
+        handCaptureTimeNs = timeNs
+        if (valid && pose != null && pose.size >= 16) {
+            pose.copyInto(handCapturePose, 0, 0, 16)
+            handCapturePoseValid = true
+        } else {
+            handCapturePoseValid = false
+            capturePoseFallbacks++
+        }
     }
 
     fun handAt(points: FloatArray, close: Float, depth: Float, palm: Float = 0f) {
@@ -895,6 +911,7 @@ class Scene(
 
     fun handGone() {
         handSeen = false
+        handCapturePoseValid = false
         closeness = 0f
     }
 
