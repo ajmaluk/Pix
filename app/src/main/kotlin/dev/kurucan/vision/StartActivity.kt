@@ -46,6 +46,26 @@ class StartActivity : ComponentActivity() {
         if (!granted) Toast.makeText(this, "Hand tracking doesn't work without camera permission", Toast.LENGTH_SHORT).show()
         render()
     }
+    private val exportLogLauncher = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val src = latestSessionLogFile()
+        if (!src.exists()) {
+            Toast.makeText(this, "No session log yet. Start VR once first.", Toast.LENGTH_SHORT).show()
+            return@registerForActivityResult
+        }
+        runCatching {
+            contentResolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                ?: error("Could not open export destination")
+            Toast.makeText(this, "Session log exported", Toast.LENGTH_SHORT).show()
+        }.onFailure {
+            Toast.makeText(this, "Export failed: ${it.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun latestSessionLogFile(): java.io.File {
+        val dir = getExternalFilesDir("logs") ?: filesDir.resolve("logs")
+        return dir.resolve("session-latest.log")
+    }
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -122,6 +142,20 @@ class StartActivity : ComponentActivity() {
                 15f, 400, 0.8f,
             ).apply { setPadding(0, dp(6), 0, dp(6)) })
             addView(toggle("Record demo video", prefs.demo) { prefs.demo = it })
+        }
+
+        card {
+            addView(label("Diagnostics", 18f, 650))
+            addView(label(
+                "Optional overlay showing FPS, frame intervals, dropped frames, thermal/battery state, hand/camera status and window count. " +
+                    "Unavailable sensor values (like SoC temp) are labelled UNAVAIL.",
+                15f, 400, 0.8f,
+            ).apply { setPadding(0, dp(6), 0, dp(6)) })
+            addView(toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it })
+            addView(button("Export last session log", false) {
+                if (latestSessionLogFile().exists()) exportLogLauncher.launch("pix-session-log.csv")
+                else Toast.makeText(this@StartActivity, "No session log yet. Enter and exit VR first.", Toast.LENGTH_SHORT).show()
+            }, params(top = 10))
         }
 
         list.addView(button("Start VR", true) { enter(true) }, params(top = 10))

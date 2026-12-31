@@ -43,9 +43,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private var roomOpened = false
     /** Peak rotation speed, decaying slowly; camera frames arrive late. */
     private var motion = 0f
-    private var statFrames = 0
-    private var statWorst = 0f
-    private var statSince = 0L
+    private val diagnostics = SessionDiagnostics()
+    private var lastDiagSnapshotNs = 0L
+    private var lastDiagLogNs = 0L
     /** Restart times when ARCore stalls; if it happens often, fall back to simple mode. */
     private val roomRestarts = ArrayDeque<Long>()
     /** There is one camera: CameraX must wait while room scanning is starting. */
@@ -149,10 +149,25 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         camera.configure(passthrough = false, hands = false)
         head.stop()
         thermal.stop()
+        persistSessionLog()
         view.onPause()
         started = false
         room.pause() // after GL has stopped
         super.onStop()
+    }
+
+    private fun persistSessionLog() {
+        val label = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} (SDK ${android.os.Build.VERSION.SDK_INT})"
+        val content = diagnostics.exportCsv(label)
+        runCatching {
+            io.execute {
+                runCatching {
+                    val dir = getExternalFilesDir("logs") ?: filesDir.resolve("logs")
+                    if (!dir.exists()) dir.mkdirs()
+                    dir.resolve("session-latest.log").writeText(content)
+                }.onFailure { Log.w("Vision", "save diagnostics", it) }
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -205,6 +220,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         val allowed = level < ThermalGuard.Level.HOT && cameraAllowed()
         if (roomOpened) {
             if (!allowed) {
+                camera.setThermalPaused(true)
                 // Pause ARCore on the GL thread while rendering continues.
                 if (room.active) view.queueEvent {
                     room.pause()
@@ -213,6 +229,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                 camera.handsStopped()
                 return
             }
+            camera.setThermalPaused(false)
             camera.configure(passthrough = false, hands = false)
             if (room.active || room.resume()) {
                 if (!prefs.hands) camera.handsStopped()
@@ -225,8 +242,13 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             roomOpened = false
         }
         val passthrough = prefs.environment == Environment.CAMERA
-        if (!allowed && (passthrough || prefs.hands) && level < ThermalGuard.Level.HOT)
+        if (!allowed && level >= ThermalGuard.Level.HOT) camera.setThermalPaused(true)
+        else if (!allowed && (passthrough || prefs.hands)) {
+            camera.setPermissionDenied()
             post { it.toast("No camera permission. You can grant it on the start screen") }
+        } else {
+            camera.setThermalPaused(false)
+        }
         if (!allowed && passthrough) post { it.environment.select(0) }
         else post { it.environment.select(prefs.environment) }
         camera.configure(allowed && passthrough, allowed && prefs.hands)
@@ -271,6 +293,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     /** Closes a window left empty after the user backs out of its app. */
     private fun watchWindows() {
+        thermal.refreshHeadroom()
         val s = scene ?: return
         val open = java.util.concurrent.CompletableFuture<List<AppWindow>>()
         view.queueEvent { open.complete(s.openWindows()) }
@@ -444,15 +467,47 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     override fun onDrawFrame(gl: GL10?) {
         val s = scene ?: return
         val now = System.nanoTime()
-        val dt = ((now - lastFrame) * 1e-9f).coerceIn(0.001f, 0.05f)
+        val rawDelta = if (lastFrame == 0L) 0L else now - lastFrame
+        if (rawDelta > 0L) diagnostics.recordFrame(rawDelta)
+        val dt = (rawDelta * 1e-9f).coerceIn(0.001f, 0.05f)
         lastFrame = now
-        statFrames++
-        statWorst = max(statWorst, dt)
-        if (now - statSince > 2_000_000_000L) {
-            android.util.Log.i("Vision", "frame: ${statFrames * 1_000_000_000L / (now - statSince)}/s worst=${(statWorst * 1000).toInt()}ms heat=$level")
-            statFrames = 0
-            statWorst = 0f
-            statSince = now
+        if (now - lastDiagSnapshotNs >= 1_000_000_000L) {
+            lastDiagSnapshotNs = now
+            val camState = when {
+                level >= ThermalGuard.Level.HOT -> Diagnostics.CameraStatus.THERMAL_PAUSED
+                !cameraAllowed() && (prefs.room || prefs.hands || prefs.environment == Environment.CAMERA) -> Diagnostics.CameraStatus.NO_PERMISSION
+                room.active && room.stalledFor > STALL_MS -> Diagnostics.CameraStatus.ARCORE_STALLED
+                room.active && room.tracked -> Diagnostics.CameraStatus.LIVE_ARCORE_TRACKING
+                room.active -> Diagnostics.CameraStatus.ARCORE_LOST
+                else -> camera.cameraStatus
+            }
+            val handState = when {
+                level >= ThermalGuard.Level.HOT -> Diagnostics.HandStatus.THERMAL_PAUSED
+                !prefs.hands -> Diagnostics.HandStatus.OFF
+                room.active && room.lens[0] <= 0f -> Diagnostics.HandStatus.STARTING
+                else -> camera.handStatus
+            }
+            val sample = diagnostics.captureSnapshot(
+                uptimeMs = SystemClock.uptimeMillis(),
+                thermalStatus = thermal.thermalStatus,
+                thermalLevel = level,
+                thermalHeadroom = thermal.thermalHeadroom,
+                batteryTempC = thermal.batteryTemp.takeIf { it > 0f },
+                batteryPercent = thermal.batteryPercent.takeIf { it >= 0 },
+                handStatus = handState,
+                cameraStatus = camState,
+                windowCount = s.windowCount,
+                maxWindows = Scene.MAX_WINDOWS,
+            )
+            if (prefs.diagnostics) {
+                s.updateDiagnostics(Diagnostics.formatOverlayLines(sample))
+                if (now - lastDiagLogNs >= 10_000_000_000L) {
+                    lastDiagLogNs = now
+                    android.util.Log.i("Vision", "diag: ${Diagnostics.formatOverlayLines(sample).joinToString(" || ")}")
+                }
+            } else {
+                s.updateDiagnostics(emptyList())
+            }
         }
 
         if (!room.active && prefs.environment == Environment.CAMERA) synchronized(camera.lock) { camera.frame?.let(s.environment::uploadCamera) }

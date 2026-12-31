@@ -53,6 +53,8 @@ class Scene(
     private val home = Panel(dist = 2f)
     private val tabs = Panel(yaw = 29f, dist = 2f)
     private val status = Panel(pitch = 19.5f, dist = 2f)
+    private val debugOverlay = Panel(pitch = 26f, dist = 1.95f)
+    private var debugOverlayText = ""
     private val toast = Panel(pitch = -17f, dist = 1.5f)
     private val scan = Panel(pitch = -11f, dist = 1.6f)
     /** Small menu that opens above the hand when the palm faces the user. */
@@ -305,8 +307,8 @@ class Scene(
     }
 
     private fun buildSettings() {
-        val rows = 11
-        val rowH = 0.118f
+        val rows = 12
+        val rowH = 0.112f
         val w = 1.36f
         home.add(Element(0f, 0f, w, rows * rowH + 0.08f, Shaders.GLASS).apply { radius = 0.09f; color = floatArrayOf(0f, 0f, 0f, 0f) })
         var index = 0
@@ -346,6 +348,7 @@ class Scene(
         toggle("VR headset view", prefs.stereo) { prefs.stereo = it }
         toggle("Wrist menu (turn your palm toward you)", prefs.wristMenu) { prefs.wristMenu = it }
         toggle("Record demo video (flat, 1080p)", prefs.demo) { prefs.demo = it }
+        toggle("Diagnostics overlay", prefs.diagnostics) { prefs.diagnostics = it }
         stepper("Volume", host.volume(0)) { host.volume(it) }
         stepper("Eye distance (IPD)", "${prefs.ipdMm} mm") { prefs.ipdMm += it }
         stepper("Field of view", "${100 * 42 / prefs.lensMm}%") { prefs.lensMm -= it * 2 }
@@ -699,7 +702,31 @@ class Scene(
     fun closeAll() {
         windows.toList().forEach(::close)
     }
+    fun updateDiagnostics(lines: List<String>) {
+        if (!prefs.diagnostics || lines.isEmpty()) {
+            debugOverlay.visible = false
+            return
+        }
+        val joined = lines.joinToString("\n")
+        if (joined == debugOverlayText) return
+        debugOverlayText = joined
+        debugOverlay.rebuild {
+            val h = 0.045f * lines.size + 0.055f
+            debugOverlay.add(Element(0f, 0f, 1.58f, h, Shaders.GLASS).apply {
+                radius = 0.045f
+                color = floatArrayOf(0f, 0f, 0f, 0.35f)
+                blocks = false
+            })
+            val startY = (lines.size - 1) * 0.045f / 2f
+            lines.forEachIndexed { idx, line ->
+                label(debugOverlay, line, 0f, startY - idx * 0.045f, 0.029f, 550, 56f).z = 0.006f
+            }
+        }
+        debugOverlay.visible = true
+    }
+
     fun openWindows(): List<AppWindow> = windows.toList()
+    val windowCount: Int get() = windows.size
 
     fun onDisplayRotated(displayId: Int) {
         val win = windows.firstOrNull { it.displayId == displayId } ?: return
@@ -756,7 +783,7 @@ class Scene(
     fun recentered() {
         // While the room is tracked the world is fixed; only the UI moves to the gaze direction.
         val yaw = if (room.active) deg(atan2(headNow[8], headNow[10])) else 0f
-        for (p in listOf(home, status)) { p.yaw = yaw; p.targetYaw = yaw }
+        for (p in listOf(home, status, debugOverlay)) { p.yaw = yaw; p.targetYaw = yaw }
         tabs.yaw = yaw + 29f; tabs.targetYaw = tabs.yaw
         if (!room.active) windows.forEach { it.movedByUser = false }
         arrange()
@@ -969,6 +996,7 @@ class Scene(
 
     private fun panels(): List<Panel> = buildList {
         if (wrist.alpha > 0.01f) add(wrist)
+        if (debugOverlay.alpha > 0.01f) add(debugOverlay)
         if (toast.alpha > 0.01f) add(toast)
         if (status.alpha > 0.01f) add(status)
         if (tabs.alpha > 0.01f) add(tabs)
@@ -1037,6 +1065,7 @@ class Scene(
         if (toast.visible && now > toastUntil) toast.visible = false
         if (scanning) updateScan()
         scan.visible = scanning
+        debugOverlay.visible = prefs.diagnostics && !scanning && debugOverlayText.isNotEmpty()
         home.visible = homeVisible && !scanning
         tabs.visible = home.visible
         status.visible = home.visible
@@ -1047,7 +1076,7 @@ class Scene(
             if (hit?.panel === wrist) wristUntil = maxOf(wristUntil, now + 2000)
             if (now > wristUntil || scanning) wrist.visible = false
         }
-        for (p in listOf(home, tabs, status, toast, scan, wrist)) p.update(ease, eye)
+        for (p in listOf(home, tabs, status, debugOverlay, toast, scan, wrist)) p.update(ease, eye)
         for (w in windows) {
             w.panel.visible = !homeVisible && !scanning && (cinema == null || cinema === w)
             w.panel.update(if (isDown && pressed?.panel === w.panel) 1f - exp(-dt * 16f) else ease, eye)

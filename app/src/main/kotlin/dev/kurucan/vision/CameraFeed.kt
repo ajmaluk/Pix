@@ -62,15 +62,41 @@ class CameraFeed(
     private var statSince = 0L
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
+    @Volatile var handStatus = Diagnostics.HandStatus.OFF
+        private set
+    @Volatile var cameraStatus = Diagnostics.CameraStatus.OFF
+        private set
+
+    fun setThermalPaused(paused: Boolean) {
+        if (paused) {
+            handStatus = Diagnostics.HandStatus.THERMAL_PAUSED
+            cameraStatus = Diagnostics.CameraStatus.THERMAL_PAUSED
+        } else {
+            if (handStatus == Diagnostics.HandStatus.THERMAL_PAUSED) handStatus = if (hands) Diagnostics.HandStatus.SEARCHING else Diagnostics.HandStatus.OFF
+            if (cameraStatus == Diagnostics.CameraStatus.THERMAL_PAUSED) cameraStatus = if (passthrough) Diagnostics.CameraStatus.OPENING else Diagnostics.CameraStatus.OFF
+        }
+    }
+
+    fun setPermissionDenied() {
+        cameraStatus = Diagnostics.CameraStatus.NO_PERMISSION
+        handStatus = Diagnostics.HandStatus.OFF
+    }
+
     fun configure(passthrough: Boolean, hands: Boolean) {
         if (passthrough == this.passthrough && hands == this.hands) return
         this.passthrough = passthrough
         this.hands = hands
+        if (!hands) handStatus = Diagnostics.HandStatus.OFF
+        else if (!handsFailed && handStatus == Diagnostics.HandStatus.OFF) handStatus = Diagnostics.HandStatus.STARTING
         if (!passthrough && !hands) {
+            if (cameraStatus != Diagnostics.CameraStatus.THERMAL_PAUSED && cameraStatus != Diagnostics.CameraStatus.NO_PERMISSION) {
+                cameraStatus = Diagnostics.CameraStatus.OFF
+            }
             provider?.unbindAll()
             worker.execute { pinch.reset() }
             return
         }
+        cameraStatus = Diagnostics.CameraStatus.OPENING
         val future = ProcessCameraProvider.getInstance(activity)
         future.addListener({
             try {
@@ -78,6 +104,7 @@ class CameraFeed(
                 bind()
             } catch (e: Exception) {
                 Log.e("Vision", "camera", e)
+                cameraStatus = Diagnostics.CameraStatus.ERROR
                 onError("Couldn't open the camera")
             }
         }, activity.mainExecutor)
@@ -120,7 +147,10 @@ class CameraFeed(
         analysis.setAnalyzer(worker) { image ->
             image.use {
                 store(it)
-                if (passthrough) onFrame()
+                if (passthrough) {
+                    cameraStatus = Diagnostics.CameraStatus.LIVE_CAMERAX
+                    onFrame()
+                }
                 if (hands && due()) frame?.let { f ->
                     detect(f) { x, y, out, i ->
                         out[i] = (x * 2 - 1) * Environment.CAM_TAN_X
@@ -217,6 +247,7 @@ class CameraFeed(
         } catch (e: Exception) {
             Log.e("Vision", "hand tracking", e)
             handsFailed = true
+            handStatus = Diagnostics.HandStatus.ERROR
             onError("Couldn't start hand tracking")
         }
     }
@@ -228,10 +259,12 @@ class CameraFeed(
         val hand = result.landmarks().firstOrNull()
         val world = result.worldLandmarks().firstOrNull()
         if (hand == null || world == null) {
+            handStatus = Diagnostics.HandStatus.SEARCHING
             stats(null)
             return pinch.lost()
         }
         statHands++
+        handStatus = Diagnostics.HandStatus.VISIBLE
         fun distance(a: Int, b: Int) = sqrt(
             (world[a].x() - world[b].x()).let { it * it } + (world[a].y() - world[b].y()).let { it * it } +
                 (world[a].z() - world[b].z()).let { it * it },

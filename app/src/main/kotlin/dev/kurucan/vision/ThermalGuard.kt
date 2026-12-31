@@ -12,11 +12,13 @@ class ThermalGuard(private val context: Context, private val onChange: (Level) -
     enum class Level { COOL, WARM, HOT, CRITICAL }
 
     private val power = context.getSystemService(PowerManager::class.java)
-    private var status = PowerManager.THERMAL_STATUS_NONE
+    @Volatile private var status = -1
 
     @Volatile var batteryTemp = 0f; private set
     @Volatile var batteryPercent = -1; private set
+    @Volatile var thermalHeadroom: Float? = null; private set
     var level = Level.COOL; private set
+    val thermalStatus: Int get() = status
 
     private val listener = PowerManager.OnThermalStatusChangedListener { status = it; evaluate() }
     private val receiver = object : BroadcastReceiver() {
@@ -24,13 +26,22 @@ class ThermalGuard(private val context: Context, private val onChange: (Level) -
     }
 
     fun start() {
+        status = runCatching { power.currentThermalStatus }.getOrDefault(-1)
+        refreshHeadroom()
         power.addThermalStatusListener(context.mainExecutor, listener)
         context.registerReceiver(receiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let(::readBattery)
     }
 
     fun stop() {
-        power.removeThermalStatusListener(listener)
-        context.unregisterReceiver(receiver)
+        runCatching { power.removeThermalStatusListener(listener) }
+        runCatching { context.unregisterReceiver(receiver) }
+    }
+
+    /** Optional API 30+ thermal headroom query; call infrequently (e.g. <= 1 Hz). */
+    fun refreshHeadroom() {
+        thermalHeadroom = runCatching {
+            power.getThermalHeadroom(10).takeIf { it.isFinite() && it >= 0f }
+        }.getOrNull()
     }
 
     private fun readBattery(i: Intent) {
