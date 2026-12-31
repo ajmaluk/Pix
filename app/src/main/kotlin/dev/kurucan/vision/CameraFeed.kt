@@ -292,10 +292,16 @@ class CameraFeed(
         val ax = a[0] - w0[0]; val ay = a[1] - w0[1]; val bx = b[0] - w0[0]; val by = b[1] - w0[1]
         val turn = (ax * by - ay * bx) / (hypot(ax, ay) * hypot(bx, by)).coerceAtLeast(1e-5f)
         val label = result.handedness().firstOrNull()?.firstOrNull()?.categoryName()
+        val confidence = result.handedness().firstOrNull()?.firstOrNull()?.score() ?: 1f
+        if (confidence < PinchDetector.MIN_CONFIDENCE) {
+            handStatus = Diagnostics.HandStatus.LOW_CONFIDENCE
+            stats(null)
+            return pinch.lowConfidence()
+        }
         val palm = when (label) { "Left" -> turn; "Right" -> -turn; else -> 0f }
         lastPalm = palm
         stats(gap)
-        pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm)
+        pinch.update(tips, gap, real / seen.coerceAtLeast(0.01f), palm, confidence)
     }
 
     /** Only numbers are logged, for tuning; images are never stored. */

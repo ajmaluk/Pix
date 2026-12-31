@@ -46,6 +46,7 @@ class CoreTest {
             override fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float) = assertTrue(closeness in 0f..1f)
             override fun onPinchDown() { log.append("D") }
             override fun onPinchUp() { log.append("U") }
+            override fun onPinchCancel() { log.append("C") }
             override fun onHandLost() { log.append("L") }
         })
         fun gap(vararg g: Float) = g.forEach { p.update(FloatArray(10), it, 0.4f) }
@@ -57,7 +58,8 @@ class CoreTest {
         gap(0.6f, 0.6f)
         assertEquals("DU", log.toString())
         gap(0.2f, 0.2f); repeat(14) { p.lost() }
-        assertEquals("DUDUL", log.toString())
+        // Safe-cancel: tracking loss while pinched must CANCEL (C), never click/onPinchUp (U).
+        assertEquals("DUDCL", log.toString())
     }
 
     @Test fun wallPolygonAreaAndInside() {

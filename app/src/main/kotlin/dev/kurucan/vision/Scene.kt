@@ -98,7 +98,22 @@ class Scene(
     private var swiped = false
     private var grabYaw = 0f
     private var grabPitch = 0f
+    private class GrabSnapshot(
+        val window: AppWindow,
+        val pos: FloatArray,
+        val targetPos: FloatArray,
+        val yaw: Float,
+        val targetYaw: Float,
+        val pitch: Float,
+        val targetPitch: Float,
+        val scale: Float,
+        val targetScale: Float,
+        val distance: Float,
+        val movedByUser: Boolean,
+    )
+
     private var grabDistance = 2f
+    private var grabBackup: GrabSnapshot? = null
     private var pressYaw = 0f
     private var pressPitch = 0f
     /** Head position in the room. */
@@ -689,10 +704,14 @@ class Scene(
 
     fun close(win: AppWindow) {
         if (!windows.remove(win)) return
+        if (pressed?.panel === win.panel || pressed?.element?.window === win) {
+            cancelInteraction("window_closed")
+        } else {
+            win.touchCancel()
+        }
         if (cinema === win) exitCinema(false)
-        if (pressed?.element?.window === win) pressed = null
         hit = null
-        win.closed = true
+        win.markClosed()
         host.closeWindow(win)
         win.releaseTexture()
         arrange()
@@ -700,6 +719,7 @@ class Scene(
     }
 
     fun closeAll() {
+        cancelInteraction("service_disconnected")
         windows.toList().forEach(::close)
     }
     fun updateDiagnostics(lines: List<String>) {
@@ -892,6 +912,50 @@ class Scene(
         press()
     }
 
+    fun handCancel() {
+        if (handPressed) cancelInteraction("hand_cancel")
+    }
+
+    /**
+     * Safely cancels any active press/drag/resize without emitting click, long-press, resize commit,
+     * or Android ACTION_UP. Restores grabbed window pose on cancel.
+     */
+    fun cancelInteraction(reason: String = "") {
+        val p = pressed
+        val backup = grabBackup
+        isDown = false
+        pressed = null
+        grabBackup = null
+        handPressed = false
+        gazeStart = null
+        longFired = false
+        swiped = false
+        dwell = 0f
+        dwellSpent = false
+        val e = p?.element ?: return
+        when {
+            e.window != null -> e.window!!.touchCancel()
+            e.corner -> windows.firstOrNull { it.panel === p.panel }?.let { w ->
+                w.preview = null
+                buildWindow(w)
+            }
+            e.grab && backup != null && !backup.window.closed -> {
+                val panel = backup.window.panel
+                backup.pos.copyInto(panel.pos)
+                backup.targetPos.copyInto(panel.targetPos)
+                panel.yaw = backup.yaw
+                panel.targetYaw = backup.targetYaw
+                panel.pitch = backup.pitch
+                panel.targetPitch = backup.targetPitch
+                panel.scale = backup.scale
+                panel.targetScale = backup.targetScale
+                backup.window.distance = backup.distance
+                backup.window.movedByUser = backup.movedByUser
+            }
+        }
+        if (reason.isNotEmpty()) android.util.Log.d("Vision", "cancelInteraction: $reason")
+    }
+
     fun handRelease() {
         if (!handPressed) return
         release()
@@ -909,6 +973,7 @@ class Scene(
         downAt = SystemClock.uptimeMillis()
         longFired = false
         swiped = false
+        grabBackup = null
         // Pressing outside the wrist menu closes it.
         if (wrist.visible && h?.panel !== wrist) wrist.visible = false
         val e = h?.element
@@ -921,7 +986,22 @@ class Scene(
         grabYaw = rayYaw()
         grabPitch = rayPitch()
         if (e?.grab == true) {
-            windows.firstOrNull { it.panel === h.panel }?.let(::focus)
+            windows.firstOrNull { it.panel === h.panel }?.let { w ->
+                focus(w)
+                grabBackup = GrabSnapshot(
+                    window = w,
+                    pos = w.panel.pos.copyOf(),
+                    targetPos = w.panel.targetPos.copyOf(),
+                    yaw = w.panel.yaw,
+                    targetYaw = w.panel.targetYaw,
+                    pitch = w.panel.pitch,
+                    targetPitch = w.panel.targetPitch,
+                    scale = w.panel.scale,
+                    targetScale = w.panel.targetScale,
+                    distance = w.distance,
+                    movedByUser = w.movedByUser,
+                )
+            }
             // Direction and distance of the window center as seen from the head.
             val to = FloatArray(3) { h.panel.pos[it] - eye[it] }
             grabDistance = hypot(hypot(to[0], to[1]), to[2]).coerceAtLeast(0.3f)
@@ -981,6 +1061,7 @@ class Scene(
         isDown = false
         val p = pressed
         pressed = null
+        grabBackup = null
         val e = p?.element ?: return
         if (e.window != null) e.window!!.touchUp()
         else if (e.corner) windows.firstOrNull { it.panel === p.panel }?.let { w ->
@@ -1088,6 +1169,8 @@ class Scene(
         if (tab == Tab.APPS) layoutPages()
 
         hit = pick()
+        val activeWin = pressed?.element?.window ?: pressed?.panel?.let { panel -> windows.firstOrNull { it.panel === panel } }
+        if (isDown && activeWin != null && activeWin.closed) cancelInteraction("window_closed")
         if (isDown) drag()
         updateDwell(dt)
         val over = hit?.element

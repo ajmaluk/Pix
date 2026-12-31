@@ -37,6 +37,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
     private lateinit var head: HeadTracker
     private lateinit var thermal: ThermalGuard
     private lateinit var shell: ShellClient
+    private lateinit var pinch: PinchDetector
     private lateinit var camera: CameraFeed
     private lateinit var audio: AudioManager
     private lateinit var room: Room
@@ -83,7 +84,9 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         audio = getSystemService(AudioManager::class.java)
         volumeControlStream = AudioManager.STREAM_MUSIC
         shell = ShellClient(this, onReady = { post { it.onShellReady() } }) {
+            pinch.reset()
             post {
+                it.cancelInteraction("service_disconnected")
                 it.closeAll()
                 it.toast("Lost connection to Shizuku")
             }
@@ -93,7 +96,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         // Fixed 60 Hz (lower frame rate rather than resolution: less heat), not lowered when hot. Only this window's preference; system settings are untouched.
         window.attributes = window.attributes.apply { preferredRefreshRate = 60f }
         thermal = ThermalGuard(this, ::onHeat)
-        camera = CameraFeed(this, PinchDetector(pinchSink), { }, { m -> post { it.toast(m) } })
+        pinch = PinchDetector(pinchSink)
+        camera = CameraFeed(this, pinch, { }, { m ->
+            pinch.reset()
+            post {
+                it.cancelInteraction("camera_error")
+                it.toast(m)
+            }
+        })
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         view = GLSurfaceView(this).apply {
@@ -144,7 +154,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
 
     override fun onStop() {
         // Nothing runs in the background: sensors, camera, GPU and virtual displays stop.
-        post { s -> s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, null) } } }
+        pinch.reset()
+        post { s ->
+            s.cancelInteraction("pause")
+            s.openWindows().forEach { w -> shell.call { it.setSurface(w.displayId, null) } }
+        }
         view.queueEvent(::stopDemo) // finalize the file cleanly (before GL stops)
         camera.configure(passthrough = false, hands = false)
         head.stop()
@@ -200,10 +214,16 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         level = next
         when (next) {
             ThermalGuard.Level.HOT -> {
-                post { it.toast("Phone is warm: camera paused (hand and room tracking stopped)") }
+                pinch.reset()
+                post {
+                    it.cancelInteraction("thermal_suspend")
+                    it.toast("Phone is warm: camera paused (hand and room tracking stopped)")
+                }
                 applyCamera()
             }
             ThermalGuard.Level.CRITICAL -> {
+                pinch.reset()
+                post { it.cancelInteraction("thermal_critical") }
                 Toast.makeText(this, "VR was closed because the phone got too hot. Let it cool down for a bit.", Toast.LENGTH_LONG).show()
                 finish()
             }
@@ -259,6 +279,7 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         override fun onHand(tips: FloatArray, closeness: Float, depth: Float, palm: Float) = post { it.handAt(tips, closeness, depth, palm) }
         override fun onHandLost() = post { it.handGone() }
         override fun onPinchUp() = post { it.handRelease() }
+        override fun onPinchCancel() = post { it.handCancel() }
     }
 
     // ---------------------------------------------------------------- Scene.Host (called from the GL thread)
@@ -371,8 +392,11 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
         post { s ->
             if (stereo) {
                 // Cardboard button: touching anywhere on the screen means "click".
-                if (action == MotionEvent.ACTION_DOWN) s.press()
-                else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) s.release()
+                when (action) {
+                    MotionEvent.ACTION_DOWN -> s.press()
+                    MotionEvent.ACTION_UP -> s.release()
+                    MotionEvent.ACTION_CANCEL -> s.cancelInteraction("touch_cancel")
+                }
                 return@post
             }
             when (action) {
@@ -389,9 +413,14 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
                     }
                     touchX = x; touchY = y
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                MotionEvent.ACTION_UP -> {
                     aim(s)
                     s.release()
+                    touching = false
+                    looking = false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    s.cancelInteraction("touch_cancel")
                     touching = false
                     looking = false
                 }
@@ -415,7 +444,16 @@ class VrActivity : ComponentActivity(), GLSurfaceView.Renderer, Scene.Host {
             // The screen is unreachable inside a headset: volume up = click (hold = drag), volume down = home view.
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_HEADSETHOOK -> {
                 if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_UP) return super.dispatchKeyEvent(e)
-                if (e.repeatCount == 0) post { if (down) it.press() else it.release() }
+                if (e.repeatCount == 0) {
+                    val canceled = (e.flags and KeyEvent.FLAG_CANCELED) != 0
+                    post {
+                        when {
+                            down -> it.press()
+                            canceled -> it.cancelInteraction("key_canceled")
+                            else -> it.release()
+                        }
+                    }
+                }
             }
             KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_BUTTON_START, KeyEvent.KEYCODE_BUTTON_Y -> {
                 if (!stereo && e.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) return super.dispatchKeyEvent(e)
